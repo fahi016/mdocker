@@ -36,16 +36,14 @@ func PrepareRootfs(containerID, imageName string) (string, error) {
 	return dst, nil
 }
 
-// CleanupRootfs unmounts /proc and removes ONLY the rootfs directory.
-// config.json is kept so mdocker ps can show stopped containers.
 func CleanupRootfs(containerID string) error {
 	rootfs := filepath.Join(containersBase, containerID, "rootfs")
 
-	// Unmount /proc before removing
-	procPath := filepath.Join(rootfs, "proc")
-	syscall.Unmount(procPath, 0) // ignore error — may already be unmounted
+	// Unmount in reverse order
+	syscall.Unmount(filepath.Join(rootfs, "proc"), 0)
+	syscall.Unmount(filepath.Join(rootfs, "dev"), 0)
 
-	return os.RemoveAll(rootfs) // only delete rootfs/, not the whole container dir
+	return os.RemoveAll(rootfs)
 }
 
 // copyDir recursively copies src directory into dst.
@@ -96,13 +94,24 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	return err
 }
 
-// PivotToRootfs chroots into the container's rootfs.
 func PivotToRootfs(rootfs string) error {
 
-	// Ensure /proc mount point exists inside rootfs
+	// Ensure /proc mount point exists
 	procPath := filepath.Join(rootfs, "proc")
 	if err := os.MkdirAll(procPath, 0755); err != nil {
 		return fmt.Errorf("failed to create /proc in rootfs: %w", err)
+	}
+
+	// Ensure /dev mount point exists
+	devPath := filepath.Join(rootfs, "dev")
+	if err := os.MkdirAll(devPath, 0755); err != nil {
+		return fmt.Errorf("failed to create /dev in rootfs: %w", err)
+	}
+
+	// Bind mount /dev from host into container
+	// This gives the container access to /dev/null, /dev/tty etc.
+	if err := syscall.Mount("/dev", devPath, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("failed to bind mount /dev: %w", err)
 	}
 
 	// chroot into the container filesystem
@@ -110,7 +119,6 @@ func PivotToRootfs(rootfs string) error {
 		return fmt.Errorf("chroot failed: %w", err)
 	}
 
-	// After chroot, "/" is our rootfs — chdir to the new root
 	if err := syscall.Chdir("/"); err != nil {
 		return fmt.Errorf("chdir to / failed: %w", err)
 	}

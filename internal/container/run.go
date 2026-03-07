@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mini-docker/internal/network"
 )
 
 func Run(args []string) {
@@ -19,7 +21,6 @@ func Run(args []string) {
 		os.Exit(1)
 	}
 
-	// args = [image, command, ...]
 	if len(args) < 2 {
 		fmt.Println("usage: mdocker run <image> <command>")
 		return
@@ -31,14 +32,28 @@ func Run(args []string) {
 
 	fmt.Printf("Starting container %s from image %s\n", containerID[:8], imageName)
 
-	// Prepare the container rootfs
+	// Setup the mdocker0 bridge (safe to call multiple times)
+	if err := network.SetupBridge(); err != nil {
+		fmt.Println("error setting up bridge:", err)
+		return
+	}
+
+	// Prepare rootfs
 	_, err := PrepareRootfs(containerID, imageName)
 	if err != nil {
 		fmt.Println("error preparing rootfs:", err)
 		return
 	}
 
-	// Write config.json with status "running"
+	// Create veth pair for this container
+	veth, err := network.CreateVethPair(containerID)
+	if err != nil {
+		fmt.Println("error creating veth pair:", err)
+		CleanupRootfs(containerID)
+		return
+	}
+
+	// Write config.json
 	cfg := ContainerConfig{
 		ID:      containerID,
 		Image:   imageName,
@@ -50,8 +65,14 @@ func Run(args []string) {
 		fmt.Println("warning: failed to save container config:", err)
 	}
 
-	// Fork child process with namespaces
-	childArgs := append([]string{"child", containerID}, cmdArgs...)
+	// Assign a container IP: 10.0.0.2 + offset based on ID
+	containerIP := "10.0.0.2" // simple fixed IP for now
+
+	// Pass network info to child via environment variables
+	childArgs := append([]string{"child", containerID,
+		"--veth", veth.ContainerEnd,
+		"--ip", containerIP,
+		"--"}, cmdArgs...)
 	cmd := exec.Command(os.Args[0], childArgs...)
 
 	cmd.Stdin  = os.Stdin
@@ -59,33 +80,69 @@ func Run(args []string) {
 	cmd.Stderr = os.Stderr
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
+		Cloneflags: syscall.CLONE_NEWPID |
+			syscall.CLONE_NEWNS  |
+			syscall.CLONE_NEWUTS |
+			syscall.CLONE_NEWNET, // NEW: network namespace
 	}
 
-	if err := cmd.Run(); err != nil {
+	// Start the child process
+	if err := cmd.Start(); err != nil {
+		fmt.Println("error starting container:", err)
+		network.CleanupVeth(veth.HostEnd)
+		CleanupRootfs(containerID)
+		return
+	}
+
+	// Move the container veth end into the container's network namespace
+	if err := network.MoveVethToNamespace(veth.ContainerEnd, cmd.Process.Pid); err != nil {
+		fmt.Println("error moving veth to namespace:", err)
+	}
+
+	// Wait for container to finish
+	if err := cmd.Wait(); err != nil {
 		fmt.Println("container exited with error:", err)
 	}
 
-	// Update status to "stopped" after container exits
-	if err := updateStatus(containerID, "stopped"); err != nil {
-		fmt.Println("warning: failed to update container status:", err)
-	}
-
-	// Cleanup the container rootfs
-	if err := CleanupRootfs(containerID); err != nil {
-		fmt.Println("warning: cleanup failed:", err)
-	}
+	// Cleanup
+	network.CleanupVeth(veth.HostEnd)
+	updateStatus(containerID, "stopped")
+	CleanupRootfs(containerID)
 }
 
 func Child(args []string) {
 
+	// Parse args: child <containerID> --veth <veth> --ip <ip> -- <cmd> [cmdArgs...]
 	if len(args) < 2 {
 		fmt.Println("error: child called with insufficient args")
 		return
 	}
 
 	containerID := args[0]
-	cmdArgs     := args[1:]
+	args = args[1:]
+
+	// Parse --veth, --ip, and -- separator
+	var vethName, containerIP string
+	var cmdArgs []string
+
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--veth":
+			i++
+			vethName = args[i]
+		case "--ip":
+			i++
+			containerIP = args[i]
+		case "--":
+			cmdArgs = args[i+1:]
+			i = len(args) // stop loop
+		}
+	}
+
+	if len(cmdArgs) == 0 {
+		fmt.Println("error: no command specified")
+		return
+	}
 
 	rootfs := containersBase + "/" + containerID + "/rootfs"
 
@@ -95,6 +152,13 @@ func Child(args []string) {
 	}
 
 	syscall.Sethostname([]byte("container-" + containerID[:6]))
+
+	// Configure network inside the container namespace
+	if vethName != "" && containerIP != "" {
+		if err := network.ConfigureContainerNetwork(vethName, containerIP); err != nil {
+			fmt.Println("warning: network setup failed:", err)
+		}
+	}
 
 	path, err := exec.LookPath(cmdArgs[0])
 	if err != nil {
