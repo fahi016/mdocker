@@ -36,15 +36,16 @@ func PrepareRootfs(containerID, imageName string) (string, error) {
 	return dst, nil
 }
 
-// CleanupRootfs unmounts /proc then removes the container directory on exit.
+// CleanupRootfs unmounts /proc and removes ONLY the rootfs directory.
+// config.json is kept so mdocker ps can show stopped containers.
 func CleanupRootfs(containerID string) error {
-	dir := filepath.Join(containersBase, containerID)
+	rootfs := filepath.Join(containersBase, containerID, "rootfs")
 
-	// Unmount /proc before removing (it may still be mounted)
-	procPath := filepath.Join(dir, "rootfs", "proc")
+	// Unmount /proc before removing
+	procPath := filepath.Join(rootfs, "proc")
 	syscall.Unmount(procPath, 0) // ignore error — may already be unmounted
 
-	return os.RemoveAll(dir)
+	return os.RemoveAll(rootfs) // only delete rootfs/, not the whole container dir
 }
 
 // copyDir recursively copies src directory into dst.

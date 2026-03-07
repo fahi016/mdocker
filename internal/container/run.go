@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
+	"time"
 )
 
 func Run(args []string) {
@@ -24,19 +26,32 @@ func Run(args []string) {
 	}
 
 	imageName   := args[0]
+	cmdArgs     := args[1:]
 	containerID := newID()
 
 	fmt.Printf("Starting container %s from image %s\n", containerID[:8], imageName)
 
-	// Prepare the container rootfs on the host side
+	// Prepare the container rootfs
 	_, err := PrepareRootfs(containerID, imageName)
 	if err != nil {
 		fmt.Println("error preparing rootfs:", err)
 		return
 	}
 
-	// child args: child <containerID> <command> [cmdArgs...]
-	childArgs := append([]string{"child", containerID}, args[1:]...)
+	// Write config.json with status "running"
+	cfg := ContainerConfig{
+		ID:      containerID,
+		Image:   imageName,
+		Command: strings.Join(cmdArgs, " "),
+		Status:  "running",
+		Created: time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+	}
+	if err := saveConfig(cfg); err != nil {
+		fmt.Println("warning: failed to save container config:", err)
+	}
+
+	// Fork child process with namespaces
+	childArgs := append([]string{"child", containerID}, cmdArgs...)
 	cmd := exec.Command(os.Args[0], childArgs...)
 
 	cmd.Stdin  = os.Stdin
@@ -51,7 +66,12 @@ func Run(args []string) {
 		fmt.Println("container exited with error:", err)
 	}
 
-	// Cleanup the container rootfs after it exits
+	// Update status to "stopped" after container exits
+	if err := updateStatus(containerID, "stopped"); err != nil {
+		fmt.Println("warning: failed to update container status:", err)
+	}
+
+	// Cleanup the container rootfs
 	if err := CleanupRootfs(containerID); err != nil {
 		fmt.Println("warning: cleanup failed:", err)
 	}
@@ -59,7 +79,6 @@ func Run(args []string) {
 
 func Child(args []string) {
 
-	// args = [containerID, command, ...]
 	if len(args) < 2 {
 		fmt.Println("error: child called with insufficient args")
 		return
@@ -68,19 +87,15 @@ func Child(args []string) {
 	containerID := args[0]
 	cmdArgs     := args[1:]
 
-	// Locate the rootfs path
 	rootfs := containersBase + "/" + containerID + "/rootfs"
 
-	// chroot into the container filesystem
 	if err := PivotToRootfs(rootfs); err != nil {
 		fmt.Println("error pivoting rootfs:", err)
 		return
 	}
 
-	// Set a container hostname
 	syscall.Sethostname([]byte("container-" + containerID[:6]))
 
-	// Find and exec the command
 	path, err := exec.LookPath(cmdArgs[0])
 	if err != nil {
 		syscall.Unmount("/proc", 0)
